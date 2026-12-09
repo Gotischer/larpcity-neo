@@ -17,6 +17,7 @@
 #include "larp/hle/gpu_hooks.h"
 #include "larp/hle/host.h"
 #include "larp/hle/modules/gameinput/mnk.h"
+#include "larp/hle/modules/gameinput/notch.h"
 #include "larp/hle/modules/gameinput/script.h"
 #include "larp/hle/modules/gameinput/sdl.h"
 #include "larp/hle/modules/gameinput/stats.h"
@@ -1065,6 +1066,25 @@ constexpr u32 kEffectCount = 64;
 constexpr std::string_view kTitleBlake3 = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 constexpr std::array<u8, 8> kApplySignature{0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48};
 
+constexpr uptr kNotchCallSite = 0xd1ab6a;
+constexpr uptr kNotchProducer = 0xd1b510;
+constexpr uptr kNotchPlayerVehicle = 0x4dd7540;
+constexpr uptr kNotchControlMode = 0x74f3b0;
+constexpr uptr kNotchProfileChooser = 0xd1bc90;
+constexpr uptr kNotchProducerGate = 0xd1bab0;
+constexpr uptr kNotchSourceFind = 0xd1b0b0;
+constexpr uptr kNotchSourceGet = 0xd1b010;
+constexpr uptr kNotchComponent12 = 0x4ec2d10;
+constexpr uptr kNotchComponent17 = 0x4e24670;
+constexpr u32 kNotchSource = 1937662562;
+constexpr u32 kNotchSourceType = 3185043843;
+
+std::atomic<uptr> g_notch_base{0};
+std::atomic<uptr> g_notch_pad{0};
+std::atomic<bool> g_notch_active{false};
+std::atomic<u32> g_notch_recorded{0xbf800000};
+std::atomic<u32> g_notch_last{0xffffffff};
+
 std::atomic<uptr> g_apply_original{0};
 std::mutex g_effects_mutex;
 TriggerEffects g_effects;
@@ -1181,7 +1201,7 @@ void capture(uptr base, const void* list) {
   static std::vector<std::pair<i32, u32>> seen;
   for (u32 index = 0; index < count; ++index) {
     const u8* object = read_at<const u8*>(objects + index);
-    if (object == nullptr || !readable(object, 0x20)) continue;
+    if (object == nullptr || !readable(object, 0x10)) continue;
     const uptr vtable = read_at<uptr>(object);
     if (!in_image(vtable, 16) || !readable(reinterpret_cast<const void*>(vtable), 16)) continue;
     const uptr getter = read_at<uptr>(reinterpret_cast<const u8*>(vtable) + sizeof(uptr));
@@ -1191,8 +1211,11 @@ void capture(uptr base, const void* list) {
     if (kind < 1 || kind > 9) continue;
     const u32 target = read_at<u32>(object + 8);
     if (target < 2 || target > 4) continue;
+    if (target == 2 || target == 3 || target == 4) g_notch_active.store(true, std::memory_order_relaxed);
     std::array<u8, 16> values{};
-    std::memcpy(values.data(), object + 0x10, values.size());
+    const usize value_count = kind == 3 ? 2 : values.size();
+    if (!readable(object + 0x10, value_count)) continue;
+    std::memcpy(values.data(), object + 0x10, value_count);
     bool first = false;
     {
       std::lock_guard lock(seen_mutex);
@@ -1224,6 +1247,7 @@ u8 apply_hook(void* pad, const void* list) {
   if (original == 0) return 0;
   const auto forward = reinterpret_cast<u8 (*)(void*, const void*)>(original);
   const u8 result = forward(pad, list);
+  g_notch_pad.store(reinterpret_cast<uptr>(pad), std::memory_order_relaxed);
   if (const std::optional<uptr> base = runtime::main_image()) capture(*base, list);
   return result;
 }
@@ -1242,18 +1266,241 @@ std::optional<std::array<u8, 32>> file_blake3(const Path& path) {
   return hash.finish256();
 }
 
-std::string hex_of(const std::array<u8, 32>& digest) {
+
+bool notch_code(uptr base, uptr address) noexcept {
+  if (address < base) return false;
+  const uptr offset = address - base;
+  return image_executable(base, offset, 1) && readable(reinterpret_cast<const void*>(address), 1);
+}
+
+float notch_throttle() noexcept {
+  const uptr pad = g_notch_pad.load(std::memory_order_relaxed);
+  if (pad == 0) return std::numeric_limits<float>::quiet_NaN();
+  if (!readable(reinterpret_cast<const void*>(pad + 0x4c), sizeof(float))) return std::numeric_limits<float>::quiet_NaN();
+  const float value = read_at<float>(reinterpret_cast<const void*>(pad + 0x4c));
+  if (!std::isfinite(value)) return std::numeric_limits<float>::quiet_NaN();
+  return std::clamp(value, -1.0f, 1.0f);
+}
+
+void notch(uptr owner, uptr player) {
+  if (owner == 0 || player == 0) return;
+  const uptr base = g_notch_base.load(std::memory_order_relaxed);
+  if (base == 0) return;
+  if (!readable(reinterpret_cast<const void*>(player + 156), sizeof(u32))) return;
+  const u32 player_id = read_at<u32>(reinterpret_cast<const void*>(player + 156));
+  const uptr holder = reinterpret_cast<uptr (*)(u32)>(base + kNotchPlayerVehicle)(player_id);
+  if (holder == 0 || !readable(reinterpret_cast<const void*>(holder + 16), 1)) return;
+  if ((read_at<u8>(reinterpret_cast<const void*>(holder + 16)) & 0x20) == 0) return;
+  if (!readable(reinterpret_cast<const void*>(holder + 2200), sizeof(uptr))) return;
+  const uptr vehicle = read_at<uptr>(reinterpret_cast<const void*>(holder + 2200));
+  if (vehicle == 0 || !readable(reinterpret_cast<const void*>(vehicle + 250), 1)) return;
+  const u8 klass = read_at<u8>(reinterpret_cast<const void*>(vehicle + 250));
+  if (klass == 8) return;
+  if (!readable(reinterpret_cast<const void*>(vehicle + 156), sizeof(u32))) return;
+  const u32 vehicle_id = read_at<u32>(reinterpret_cast<const void*>(vehicle + 156));
+  const u32 mode = reinterpret_cast<u32 (*)(uptr)>(base + kNotchControlMode)(player);
+  const bool simple = (mode & ~2u) == 0 || mode == 3;
+  u32 key = 0;
+  u32 other = 0;
+  reinterpret_cast<u64 (*)(uptr, u32*, u32*, u8)>(base + kNotchProfileChooser)(vehicle, &key, &other, simple ? 1 : 0);
+  const bool gated = reinterpret_cast<u8 (*)(u32, u64, u8)>(base + kNotchProducerGate)(player_id, vehicle_id, klass) != 0;
+  const uptr component12 = reinterpret_cast<uptr (*)(u32)>(base + kNotchComponent12)(vehicle_id);
+  const bool flagged =
+      component12 == 0 ||
+      (readable(reinterpret_cast<const void*>(component12 + 0x14d), 1) &&
+       read_at<u8>(reinterpret_cast<const void*>(component12 + 0x14d)) != 0);
+  const uptr component17 = reinterpret_cast<uptr (*)(u32)>(base + kNotchComponent17)(vehicle_id);
+  const bool geared = component17 != 0 &&
+                      readable(reinterpret_cast<const void*>(component17 + 0x5d0), sizeof(u16)) &&
+                      readable(reinterpret_cast<const void*>(component17 + 0x5d8), sizeof(u16)) &&
+                      read_at<u16>(reinterpret_cast<const void*>(component17 + 0x5d0)) != 0xffff &&
+                      read_at<u16>(reinterpret_cast<const void*>(component17 + 0x5d8)) != 0xffff;
+  const float throttle = notch_throttle();
+  u32 bits = g_notch_recorded.load(std::memory_order_relaxed);
+  float recorded = 0.0f;
+  std::memcpy(&recorded, &bits, sizeof recorded);
+  const bool apply = notch_decide(klass, gated && flagged, geared, throttle, recorded);
+  std::memcpy(&bits, &recorded, sizeof bits);
+  g_notch_recorded.store(bits, std::memory_order_relaxed);
+
+  const uptr registry = owner + 704;
+  u8 handle[4]{};
+  reinterpret_cast<u64 (*)(uptr, u8*, u32)>(base + kNotchSourceFind)(registry, handle, kNotchSource);
+  if (handle[2] == 0 || static_cast<u16>(handle[0] | (handle[1] << 8)) == 0) return;
+  const u8 key_handle[4]{handle[0], handle[1], handle[2], 0};
+  uptr got[2]{};
+  reinterpret_cast<u64 (*)(uptr, uptr*, const u8*)>(base + kNotchSourceGet)(registry, got, key_handle);
+  const uptr refs = got[0];
+  const uptr source = got[1];
+  if (source == 0 || refs == 0) return;
+  if (!readable(reinterpret_cast<const void*>(source), sizeof(uptr))) return;
+  const uptr* table = read_at<const uptr*>(reinterpret_cast<const void*>(source));
+  if (table == nullptr || !readable(table, 11 * sizeof(uptr))) return;
+  if (!notch_code(base, table[0]) || !notch_code(base, table[10])) return;
+  if (!readable(reinterpret_cast<const void*>(owner + 744), sizeof(i32))) return;
+  if (!readable(reinterpret_cast<const void*>(refs), sizeof(i32))) return;
+  auto* busy = reinterpret_cast<std::atomic<i32>*>(owner + 744);
+  if (reinterpret_cast<u8 (*)(uptr, u32)>(table[0])(source, kNotchSourceType) != 0) {
+    busy->fetch_add(1, std::memory_order_seq_cst);
+    reinterpret_cast<std::atomic<i32>*>(refs)->fetch_sub(1, std::memory_order_seq_cst);
+    if (apply) {
+      reinterpret_cast<void (*)(uptr, u32)>(table[10])(source, key);
+    } else if (readable(reinterpret_cast<const void*>(source + 24), 1)) {
+      *reinterpret_cast<u8*>(source + 24) = 0;
+    }
+    busy->fetch_sub(1, std::memory_order_seq_cst);
+  } else {
+    reinterpret_cast<std::atomic<i32>*>(refs)->fetch_sub(1, std::memory_order_seq_cst);
+  }
+
+  const u32 state = static_cast<u32>(klass) | (static_cast<u32>(gated) << 8) | (static_cast<u32>(flagged) << 9) |
+                    (static_cast<u32>(geared) << 10) | (static_cast<u32>(apply) << 11) | ((key & 0xfff) << 12);
+  if (g_notch_last.exchange(state, std::memory_order_relaxed) != state) {
+    LARP_LOG(Info, "gameinput", "R2 notch prototype: PS5 vehicle block after the title's vehicle trigger producer",
+             log_arg("class", static_cast<u32>(klass)), log_arg("gate", gated), log_arg("geared", geared),
+             log_arg("throttle", throttle), log_arg("apply", apply), log_arg("key", key));
+  }
+}
+
+u8 notch_producer(uptr owner, uptr player) {
+  const uptr base = g_notch_base.load(std::memory_order_acquire);
+  if (base == 0) return 0;
+  const u8 result = reinterpret_cast<u8 (*)(uptr, uptr)>(base + kNotchProducer)(owner, player);
+  if (g_notch_active.load(std::memory_order_relaxed)) notch(owner, player);
+  return result;
+}
+
+void* page_near(uptr target) noexcept {
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  const uptr step = info.dwAllocationGranularity != 0 ? info.dwAllocationGranularity : 0x10000;
+  constexpr uptr kReach = 0x7fff0000;
+  const uptr start = target & ~(step - 1);
+  for (uptr address = start; address >= step && start - address <= kReach; address -= step) {
+    if (void* page = VirtualAlloc(reinterpret_cast<void*>(address), step, MEM_RESERVE | MEM_COMMIT,
+                                  PAGE_READWRITE)) {
+      return page;
+    }
+  }
+  for (uptr address = start + step; address - start <= kReach; address += step) {
+    if (void* page = VirtualAlloc(reinterpret_cast<void*>(address), step, MEM_RESERVE | MEM_COMMIT,
+                                  PAGE_READWRITE)) {
+      return page;
+    }
+  }
+  return nullptr;
+}
+
+void install_vehicle_notch() {
+  static std::mutex install_mutex;
+  static bool installed = false;
+  std::lock_guard lock(install_mutex);
+  if (installed) return;
+  const std::optional<uptr> base = runtime::main_image();
+  if (!base) {
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the title image is not known");
+    return;
+  }
+  constexpr std::array<uptr, 8> kCalls{kNotchPlayerVehicle, kNotchControlMode, kNotchProfileChooser,
+                                       kNotchProducerGate,  kNotchComponent12,  kNotchComponent17,
+                                       kNotchSourceFind,    kNotchSourceGet};
+  for (const uptr rva : kCalls) {
+    if (!notch_code(*base, *base + rva)) {
+      LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, a vehicle call is outside the title code",
+                    log_arg("rva", rva));
+      return;
+    }
+  }
+  if (!notch_code(*base, *base + kNotchProducer) || !image_executable(*base, kNotchCallSite, 5)) {
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: the vehicle producer call is outside the title code");
+    return;
+  }
+  auto* site = reinterpret_cast<u8*>(*base + kNotchCallSite);
+  if (!readable(site, 5)) {
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the call site is not readable");
+    return;
+  }
+  const i32 rel = read_at<i32>(site + 1);
+  const uptr called = *base + kNotchCallSite + 5 + static_cast<uptr>(static_cast<iptr>(rel));
+  if (*site != 0xe8 || called != *base + kNotchProducer) {
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the call is not the expected one");
+    return;
+  }
+  auto* page = static_cast<u8*>(page_near(*base + kNotchCallSite));
+  if (page == nullptr) {
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, no page near the image");
+    return;
+  }
+  const uptr hook = reinterpret_cast<uptr>(&notch_producer);
+  page[0] = 0x48;
+  page[1] = 0xb8;
+  std::memcpy(page + 2, &hook, sizeof hook);
+  page[10] = 0xff;
+  page[11] = 0xe0;
+  DWORD old = 0;
+  if (VirtualProtect(page, 16, PAGE_EXECUTE_READ, &old) == 0) {
+    VirtualFree(page, 0, MEM_RELEASE);
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the trampoline stays writable");
+    return;
+  }
+  if (FlushInstructionCache(GetCurrentProcess(), page, 16) == 0) {
+    VirtualFree(page, 0, MEM_RELEASE);
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the trampoline cache could not be flushed");
+    return;
+  }
+  const auto distance = static_cast<i64>(reinterpret_cast<uptr>(page)) - static_cast<i64>(*base + kNotchCallSite + 5);
+  if (distance < -0x7fff0000 || distance > 0x7fff0000) {
+    VirtualFree(page, 0, MEM_RELEASE);
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the trampoline is out of reach");
+    return;
+  }
+  if (VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &old) == 0) {
+    VirtualFree(page, 0, MEM_RELEASE);
+    LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the call would not become writable");
+    return;
+  }
+  g_notch_base.store(*base, std::memory_order_release);
+  const i32 patch = static_cast<i32>(distance);
+  std::memcpy(site + 1, &patch, sizeof patch);
+  DWORD restored = 0;
+  if (VirtualProtect(site, 5, old, &restored) == 0) {
+    const DWORD restore_error = GetLastError();
+    std::memcpy(site + 1, &rel, sizeof rel);
+    DWORD back = 0;
+    if (VirtualProtect(site, 5, old, &back) == 0) {
+      LARP_LOG_ONCE(Error, "gameinput", "R2 notch prototype: rolled back, but the call site stays writable",
+                    log_arg("why", restore_error));
+    } else {
+      LARP_LOG_ONCE(Warn, "gameinput", "R2 notch prototype: not installed, the call site was rolled back",
+                    log_arg("why", restore_error));
+    }
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    VirtualFree(page, 0, MEM_RELEASE);
+    return;
+  }
+  if (FlushInstructionCache(GetCurrentProcess(), site, 5) == 0) {
+    installed = true;
+    LARP_LOG_ONCE(Error, "gameinput", "R2 notch prototype: call patched but cache flush failed; trampoline retained");
+    return;
+  }
+  g_notch_base.store(*base, std::memory_order_release);
+  installed = true;
+  LARP_LOG(Info, "gameinput",
+           "R2 notch prototype: the PS5 vehicle block runs after the title's vehicle trigger producer");
+}
+
+}  // namespace
+
+std::string hex_of(std::span<const u8> bytes) {
   static constexpr char kDigits[] = "0123456789abcdef";
   std::string out;
-  out.reserve(digest.size() * 2);
-  for (const u8 byte : digest) {
+  out.reserve(bytes.size() * 2);
+  for (const u8 byte : bytes) {
     out.push_back(kDigits[byte >> 4]);
     out.push_back(kDigits[byte & 0xf]);
   }
   return out;
 }
-
-}  // namespace
 
 void install_adaptive_triggers() {
   static std::mutex install_mutex;
@@ -1331,6 +1578,7 @@ void install_adaptive_triggers() {
   }
   installed = true;
   LARP_LOG(Info, "gameinput", "adaptive triggers: forwarding the title's DualSense effects");
+  install_vehicle_notch();
 }
 
 TriggerEffects adaptive_triggers() noexcept {

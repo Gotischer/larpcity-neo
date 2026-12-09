@@ -4,10 +4,12 @@
 // of both transports.
 #include <array>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <vector>
 
 #include "check.h"
+#include "larp/hle/modules/gameinput/notch.h"
 #include "larp/hle/modules/gameinput/trigger.h"
 
 using namespace larp;
@@ -41,6 +43,8 @@ TEST(gameinput_trigger_decode) {
   values[1] = 5;
   CHECK(gi::decode_trigger_effect(3, values) ==
         effect_of({0x21, 0xFC, 0x03, 0x00, 0x49, 0x92, 0x24, 0x00, 0x00, 0x00, 0x00}));
+  values = {0x00, 0x00, 0x7B, 0x01};
+  CHECK(gi::decode_trigger_effect(3, values) == gi::kEffectOff);
   values = {};
   values[0] = 3;
   values[1] = 5;
@@ -141,4 +145,28 @@ TEST(gameinput_trigger_report_bluetooth) {
   CHECK(bytes[75] == 0x77);
   CHECK(bytes[76] == 0x92);
   CHECK(bytes[77] == 0x52);
+}
+
+TEST(gameinput_trigger_notch_decide) {
+  float recorded = -1.0f;
+  CHECK(!gi::notch_decide(9, false, false, 0.5f, recorded));
+  CHECK(recorded == -1.0f);
+  CHECK(!gi::notch_decide(4, false, true, 0.5f, recorded));
+  CHECK(!gi::notch_decide(4, true, false, std::numeric_limits<float>::quiet_NaN(), recorded));
+  CHECK(recorded == -1.0f);
+  CHECK(gi::notch_decide(9, true, false, 0.0f, recorded));
+  CHECK(gi::notch_decide(10, true, false, 0.0f, recorded));
+  CHECK(gi::notch_decide(11, true, false, 0.0f, recorded));
+  CHECK(!gi::notch_decide(8, true, false, 0.0f, recorded));
+  CHECK(recorded == -1.0f);
+  CHECK(gi::notch_decide(4, true, true, 0.75f, recorded));
+  CHECK(recorded == 0.75f);
+  CHECK(gi::notch_decide(4, true, false, 0.80f, recorded));
+  CHECK(recorded == 0.75f);
+  CHECK(gi::notch_decide(4, true, false, 0.66f, recorded));
+  CHECK(recorded == 0.75f);
+  CHECK(!gi::notch_decide(4, true, false, 0.86f, recorded));
+  CHECK(recorded == -1.0f);
+  CHECK(!gi::notch_decide(4, true, false, 0.0f, recorded));
+  CHECK(recorded == -1.0f);
 }
