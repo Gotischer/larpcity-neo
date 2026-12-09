@@ -35,6 +35,7 @@
 
 #include "larp/core/base.h"
 #include "larp/core/platform.h"
+#include "larp/hle/modules/gameinput/trigger.h"
 #include "larp/hle/modules/xgameruntime.h"
 #include "larp/hle/registry.h"
 
@@ -140,18 +141,9 @@ static_assert(sizeof(KeyState) == 12);
 /// the source: the host's call can block, and must not hold up the readings.
 using Rumbler = std::function<void(usize slot, u16 low, u16 high, u16 left_trigger, u16 right_trigger)>;
 
-using TriggerEffect = std::array<u8, 11>;
-
-struct TriggerEffects {
-  TriggerEffect left{};
-  TriggerEffect right{};
-  std::optional<std::array<u8, 3>> lightbar;
-
-  friend constexpr bool operator==(const TriggerEffects&, const TriggerEffects&) = default;
-};
-
 [[nodiscard]] TriggerEffects adaptive_triggers() noexcept;
 void set_adaptive_triggers(const TriggerEffects& effects) noexcept;
+void install_adaptive_triggers();
 
 /// The host's input.
 class Source {

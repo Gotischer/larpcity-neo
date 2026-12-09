@@ -9,19 +9,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <format>
 #include <mutex>
 
 #include <optional>
-#include <span>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#include "larp/core/crc32.h"
 #include "larp/core/log.h"
 
 #include <windows.h>
@@ -212,7 +209,7 @@ struct Shared {
   std::atomic<bool> stopping{false};
   std::atomic<bool> close_release_sent{false};
   /// Serializes the HID reports of the thread and of the suspend routine.
-  std::recursive_mutex hid_mutex;
+  std::mutex hid_mutex;
   std::array<std::optional<HidTarget>, PADS> hid_targets{};
   std::mutex stopped_mutex;
   std::condition_variable stopped_cv;
@@ -228,6 +225,7 @@ struct Shared {
 
 std::mutex g_close_shared_mutex;
 std::shared_ptr<Shared> g_close_shared;
+std::vector<std::shared_ptr<Shared>> g_registered_shared;
 
 void release_targets(Shared& shared, std::string_view reason);
 
@@ -322,49 +320,6 @@ Snapshot snapshot_of(const Raw& raw, u32 changes) {
   return s;
 }
 
-using Trigger = std::array<u8, 11>;
-
-struct Triggers {
-  Trigger left{};
-  Trigger right{};
-
-  friend constexpr bool operator==(const Triggers&, const Triggers&) = default;
-};
-
-constexpr Trigger kEffectOff{0x05};
-
-constexpr Trigger zone_effect(u8 mode, u8 force, u8 frequency) {
-  Trigger effect{};
-  effect[0] = mode;
-  effect[1] = 0xFF;
-  effect[2] = 0x03;
-  u32 bits = 0;
-  for (usize zone = 0; zone < 10; ++zone) bits |= static_cast<u32>(force) << (3 * zone);
-  effect[3] = static_cast<u8>(bits & 0xFF);
-  effect[4] = static_cast<u8>((bits >> 8) & 0xFF);
-  effect[5] = static_cast<u8>((bits >> 16) & 0xFF);
-  effect[6] = static_cast<u8>((bits >> 24) & 0xFF);
-  effect[9] = frequency;
-  return effect;
-}
-
-Trigger vibration(u16 level) {
-  if (level == 0) return Trigger{};
-  const float clamped = static_cast<float>(level) / 65535.0f;
-  const u8 force = static_cast<u8>(std::lround(clamped * 7.0f));
-  if (force == 0) return Trigger{};
-  return zone_effect(0x26, force, static_cast<u8>(std::lround(28.0f + clamped * 52.0f)));
-}
-
-Triggers resolve(const Triggers& sent, const Triggers& wanted) {
-  const auto one = [](const Trigger& prev, const Trigger& next) -> Trigger {
-    if (next[0] != 0) return next;
-    if (prev[0] != 0 && prev[0] != 0x05) return kEffectOff;
-    return Trigger{};
-  };
-  return Triggers{one(sent.left, wanted.left), one(sent.right, wanted.right)};
-}
-
 constexpr u16 kSony = 0x054C;
 constexpr u16 kDualSense = 0x0CE6;
 constexpr u16 kDualSenseEdge = 0x0DF2;
@@ -373,7 +328,7 @@ struct Hid {
   HANDLE handle = INVALID_HANDLE_VALUE;
   u16 output_length = 0;
   bool bluetooth = false;
-  Triggers sent;
+  TriggerEffects sent;
   std::optional<std::array<u8, 3>> sent_lightbar;
 };
 
@@ -412,73 +367,26 @@ std::optional<Hid> open_hid(const Api& api, Gamepad gamepad) {
   return hid;
 }
 
-std::vector<u8> report(const Hid& hid, u16 low, u16 high, const Triggers& triggers,
-                      const std::optional<std::array<u8, 3>>& lightbar) {
-  const usize common = hid.bluetooth ? 3 : 1;
-  std::vector<u8> bytes(std::max<usize>(hid.output_length, hid.bluetooth ? 78 : 48), 0);
-  if (hid.bluetooth) {
-    bytes[0] = 0x31;
-    bytes[1] = 0x00;
-    bytes[2] = 0x10;
-  } else {
-    bytes[0] = 0x02;
-  }
-  bytes[common] = 0x03;
-  if (triggers.right[0] != 0) {
-    bytes[common] |= 0x04;
-    for (usize i = 0; i < 11; ++i) bytes[common + 10 + i] = triggers.right[i];
-  }
-  if (triggers.left[0] != 0) {
-    bytes[common] |= 0x08;
-    for (usize i = 0; i < 11; ++i) bytes[common + 21 + i] = triggers.left[i];
-  }
-  bytes[common + 2] = static_cast<u8>(high >> 8);
-  bytes[common + 3] = static_cast<u8>(low >> 8);
-  if (lightbar) {
-    bytes[common + 1] |= 0x04;
-    bytes[common + 38] |= 0x02;
-    bytes[common + 41] = 0x02;
-    bytes[common + 44] = (*lightbar)[0];
-    bytes[common + 45] = (*lightbar)[1];
-    bytes[common + 46] = (*lightbar)[2];
-  }
-  if (hid.bluetooth) {
-    const u8 header = 0xA2;
-    const u32 crc = crc32(crc32(0, std::span<const u8>(&header, 1)), std::span<const u8>(bytes.data(), 74));
-    bytes[74] = static_cast<u8>(crc & 0xFF);
-    bytes[75] = static_cast<u8>((crc >> 8) & 0xFF);
-    bytes[76] = static_cast<u8>((crc >> 16) & 0xFF);
-    bytes[77] = static_cast<u8>((crc >> 24) & 0xFF);
-  }
-  return bytes;
-}
-
 void release_targets(Shared& shared, std::string_view reason) {
   std::lock_guard lock(shared.hid_mutex);
-  Triggers off;
+  TriggerEffects off;
   off.left = kEffectOff;
   off.right = kEffectOff;
   const std::optional<std::array<u8, 3>> lightbar{std::array<u8, 3>{0, 0, 0x40}};
-  bool released = false;
   for (usize slot = 0; slot < PADS; ++slot) {
     if (!shared.hid_targets[slot]) continue;
     const HidTarget target = *shared.hid_targets[slot];
-    Hid hid;
-    hid.output_length = target.output_length;
-    hid.bluetooth = target.bluetooth;
-    const std::vector<u8> bytes = report(hid, 0, 0, off, lightbar);
+    const std::vector<u8> bytes = report_bytes(target.output_length, target.bluetooth, 0, 0, off, lightbar);
     DWORD written = 0;
     const BOOL sent = WriteFile(target.handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
     if (sent != 0 && written == static_cast<DWORD>(bytes.size())) {
       LARP_LOG(Info, "gameinput", "host pads: DualSense reset report sent", log_arg("slot", slot),
                log_arg("reason", reason));
-      released = true;
     } else {
       LARP_LOG(Warn, "gameinput", "host pads: could not send DualSense reset report", log_arg("slot", slot),
                log_arg("reason", reason), log_arg("why", GetLastError()));
     }
   }
-  if (!released) LARP_LOG(Warn, "gameinput", "host pads: no DualSense HID target to reset", log_arg("reason", reason));
 }
 
 /// A pad SDL opened, in a slot.
@@ -493,11 +401,16 @@ struct Pad {
   std::optional<Hid> hid;
 };
 
+void close_hid_locked(Pad& pad) {
+  if (!pad.hid) return;
+  CloseHandle(pad.hid->handle);
+  pad.hid.reset();
+}
+
 void close_hid(Shared& shared, Pad& pad) {
   if (!pad.hid) return;
   std::lock_guard lock(shared.hid_mutex);
-  CloseHandle(pad.hid->handle);
-  pad.hid.reset();
+  close_hid_locked(pad);
 }
 
 /// The messages of this thread's windows: any window SDL made on it gets
@@ -525,14 +438,17 @@ struct Thread {
   bool trigger_refused = false;
   bool hid_refused = false;
 
-  /// Tells the suspend routine which handle to write the release report to.
-  void publish(usize slot, const Pad& pad) {
-    std::lock_guard lock(shared->hid_mutex);
+  void publish_locked(usize slot, const Pad& pad) {
     if (pad.hid) {
       shared->hid_targets[slot] = HidTarget{pad.hid->handle, pad.hid->output_length, pad.hid->bluetooth};
     } else {
       shared->hid_targets[slot].reset();
     }
+  }
+
+  void publish(usize slot, const Pad& pad) {
+    std::lock_guard lock(shared->hid_mutex);
+    publish_locked(slot, pad);
   }
 
   void tick() {
@@ -541,6 +457,7 @@ struct Thread {
     plug();
     read();
     rumble();
+    install_adaptive_triggers();
   }
 
   /// Closes the pads that went, opens those that came.
@@ -709,7 +626,7 @@ struct Thread {
     std::lock_guard lock(shared->hid_mutex);
     Hid& hid = *pad.hid;
     const TriggerEffects built = adaptive_triggers();
-    Triggers wanted;
+    TriggerEffects wanted;
     if (pad.triggers) {
       wanted.left = vibration(pad.triggers->first.first);
       wanted.right = vibration(pad.triggers->first.second);
@@ -720,12 +637,12 @@ struct Thread {
     }
     if (built.left[0] != 0) wanted.left = built.left;
     if (built.right[0] != 0) wanted.right = built.right;
-    const Triggers next = resolve(hid.sent, wanted);
+    const TriggerEffects next = resolve(hid.sent, wanted);
     const auto lightbar = built.lightbar ? built.lightbar : hid.sent_lightbar;
     if (!speeds && next == hid.sent && lightbar == hid.sent_lightbar) return true;
     const u16 low = speeds ? speeds->first : (pad.rumble ? pad.rumble->first.first : 0);
     const u16 high = speeds ? speeds->second : (pad.rumble ? pad.rumble->first.second : 0);
-    const std::vector<u8> bytes = report(hid, low, high, next, lightbar);
+    const std::vector<u8> bytes = report_bytes(hid.output_length, hid.bluetooth, low, high, next, lightbar);
     DWORD written = 0;
     if (WriteFile(hid.handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) == 0 ||
         written != static_cast<DWORD>(bytes.size())) {
@@ -735,8 +652,8 @@ struct Thread {
         LARP_LOG(Warn, "gameinput", "host pads: a DualSense took no HID report, SDL drives it", log_arg("slot", slot),
                  log_arg("why", error));
       }
-      close_hid(*shared, pad);
-      publish(slot, pad);
+      close_hid_locked(pad);
+      publish_locked(slot, pad);
       return false;
     }
     hid.sent = next;
@@ -747,9 +664,9 @@ struct Thread {
   void release(usize slot, Pad& pad) {
     std::lock_guard lock(shared->hid_mutex);
     Hid& hid = *pad.hid;
-    const Triggers next = resolve(hid.sent, Triggers{});
+    const TriggerEffects next = resolve(hid.sent, TriggerEffects{});
     const std::optional<std::array<u8, 3>> lightbar{std::array<u8, 3>{0, 0, 0x40}};
-    const std::vector<u8> bytes = report(hid, 0, 0, next, lightbar);
+    const std::vector<u8> bytes = report_bytes(hid.output_length, hid.bluetooth, 0, 0, next, lightbar);
     DWORD written = 0;
     const BOOL sent = WriteFile(hid.handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
     if (sent != 0 && written == static_cast<DWORD>(bytes.size())) {
@@ -758,8 +675,8 @@ struct Thread {
       LARP_LOG(Warn, "gameinput", "host pads: could not release DualSense effects at shutdown",
                log_arg("why", GetLastError()));
     }
-    close_hid(*shared, pad);
-    publish(slot, pad);
+    close_hid_locked(pad);
+    publish_locked(slot, pad);
   }
 
   /// Closes the pads and stops SDL.
@@ -838,10 +755,7 @@ void release_for_shutdown() {
     const std::lock_guard lock(g_close_shared_mutex);
     shared = g_close_shared;
   }
-  if (!shared) {
-    LARP_LOG(Warn, "gameinput", "host pads: no DualSense state available for shutdown reset");
-    return;
-  }
+  if (!shared) return;
   shared->stopping.store(true, std::memory_order_release);
   bool expected = false;
   if (shared->close_release_sent.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
@@ -895,6 +809,9 @@ std::expected<std::unique_ptr<Source>, std::string> start() {
   if (status != 0) {
     LARP_LOG(Warn, "gameinput", "host pads: could not register the DualSense suspend routine",
              log_arg("status", status));
+  } else {
+    const std::lock_guard held(g_close_shared_mutex);
+    g_registered_shared.push_back(shared);
   }
   LARP_LOG(Info, "gameinput", "host pads: from SDL", log_arg("source", what));
   return std::unique_ptr<Source>(std::make_unique<Sdl>(std::move(shared)));

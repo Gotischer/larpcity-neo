@@ -226,8 +226,8 @@ larp_library(larp_hle
   $<$<PLATFORM_ID:Windows>:src/hle/modules/apu_win.cpp>
   $<$<PLATFORM_ID:Windows>:src/hle/settings_win.cpp>
 )
-target_link_libraries(larp_hle PUBLIC larp_loader larp_pe larp_core larp_game larp_formats
-  $<$<PLATFORM_ID:Windows>:hid>)
+target_link_libraries(larp_hle PUBLIC larp_loader larp_pe larp_core larp_game larp_formats)
+target_link_libraries(larp_hle PRIVATE $<$<PLATFORM_ID:Windows>:hid>)
 
 # larp: the command-line front end (`run`, `config`). apps/larp/gpu.cpp is the
 # one place the GPU layer behind the runtime is chosen.
@@ -306,6 +306,7 @@ if(LARP_TESTS)
     tests/unit/hle/hle8_test.cpp
     tests/unit/hle/hle9_test.cpp
     tests/unit/hle/release_config_test.cpp
+    tests/unit/hle/gameinput_trigger_test.cpp
     apps/larp/cli.cpp
     tests/unit/gpu/leaf_test.cpp
     tests/unit/gpu/frame_test.cpp

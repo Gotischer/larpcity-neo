@@ -1076,89 +1076,16 @@ T read_at(const void* address) {
   return value;
 }
 
-constexpr TriggerEffect kEffectOff{0x05};
-
-TriggerEffect encode_multi_position(u8 mode, const std::array<u8, 10>& strengths, u8 frequency) {
-  TriggerEffect effect{};
-  u32 mask = 0;
-  u32 packed = 0;
-  for (usize zone = 0; zone < 10; ++zone) {
-    const u8 strength = strengths[zone];
-    if (strength == 0) continue;
-    mask |= 1u << zone;
-    const u32 force = static_cast<u32>((strength < 8 ? strength : 8) - 1);
-    packed |= force << (3 * zone);
-  }
-  if (mask == 0) return kEffectOff;
-  effect[0] = mode;
-  effect[1] = static_cast<u8>(mask & 0xFF);
-  effect[2] = static_cast<u8>((mask >> 8) & 0x03);
-  effect[3] = static_cast<u8>(packed & 0xFF);
-  effect[4] = static_cast<u8>((packed >> 8) & 0xFF);
-  effect[5] = static_cast<u8>((packed >> 16) & 0xFF);
-  effect[6] = static_cast<u8>((packed >> 24) & 0xFF);
-  effect[9] = frequency;
-  return effect;
-}
-
-TriggerEffect decode_trigger_effect(i32 kind, const std::array<u8, 16>& values) {
-  std::array<u8, 10> strengths{};
-  switch (kind) {
-    case 2:
-      return kEffectOff;
-    case 3: {
-      const usize position = std::min<usize>(values[0], 9);
-      const u8 strength = std::min<u8>(values[1], 8);
-      for (usize zone = position; zone < strengths.size(); ++zone) strengths[zone] = strength;
-      return encode_multi_position(0x21, strengths, 0);
-    }
-    case 4: {
-      const u8 start = std::clamp<u8>(values[0], 2, 7);
-      const u8 end = std::clamp<u8>(values[1], static_cast<u8>(start + 1), 8);
-      const u8 strength = std::min<u8>(values[2], 8);
-      if (strength == 0) return kEffectOff;
-      TriggerEffect effect{};
-      const u16 mask = static_cast<u16>((1u << start) | (1u << end));
-      effect[0] = 0x25;
-      effect[1] = static_cast<u8>(mask & 0xFF);
-      effect[2] = static_cast<u8>((mask >> 8) & 0x03);
-      effect[3] = static_cast<u8>((strength - 1) & 7);
-      return effect;
-    }
-    case 5: {
-      const u8 frequency = values[2];
-      if (frequency == 0) return kEffectOff;
-      const usize position = std::min<usize>(values[0], 9);
-      const u8 amplitude = std::min<u8>(values[1], 8);
-      for (usize zone = position; zone < strengths.size(); ++zone) strengths[zone] = amplitude;
-      TriggerEffect effect = encode_multi_position(0x26, strengths, frequency);
-      if (effect[0] == 0x26) effect[9] = frequency;
-      return effect;
-    }
-    case 7:
-      std::copy_n(values.begin(), strengths.size(), strengths.begin());
-      return encode_multi_position(0x21, strengths, 0);
-    case 8: {
-      const u8 start = std::min<u8>(values[0], 8);
-      const u8 end = std::clamp<u8>(values[1], static_cast<u8>(start + 1), 9);
-      const float slope = (static_cast<float>(values[3]) - static_cast<float>(values[2])) /
-                          static_cast<float>(end - start);
-      for (usize zone = start; zone <= end; ++zone) {
-        strengths[zone] = static_cast<u8>(std::lround(static_cast<float>(values[2]) +
-                                                      slope * static_cast<float>(zone - start)));
-      }
-      for (usize zone = static_cast<usize>(end) + 1; zone < strengths.size(); ++zone) strengths[zone] = values[3];
-      return encode_multi_position(0x21, strengths, 0);
-    }
-    case 9: {
-      if (values[0] == 0) return kEffectOff;
-      std::copy_n(values.begin() + 1, strengths.size(), strengths.begin());
-      return encode_multi_position(0x26, strengths, values[0]);
-    }
-    default:
-      return TriggerEffect{};
-  }
-}
+/// The effect-array descriptor the pinned title build's apply routine is
+/// handed: the effect objects' pointer at +0, their count (u32) at +8.
+struct EffectList {
+  const u8* const* objects;
+  u32 count;
+};
+static_assert(offsetof(EffectList, objects) == 0);
+static_assert(offsetof(EffectList, count) == 8);
+constexpr usize kEffectListBytes = offsetof(EffectList, count) + sizeof(u32);
+static_assert(kEffectListBytes == 12);
 
 bool readable(const void* address, usize size) noexcept {
   if (address == nullptr || size == 0) return false;
@@ -1237,9 +1164,9 @@ bool image_data(uptr base, uptr offset, uptr size) noexcept {
 
 void capture(uptr base, const void* list) {
   TriggerEffects found = adaptive_triggers();
-  if (list == nullptr || !readable(list, 12)) return;
+  if (list == nullptr || !readable(list, kEffectListBytes)) return;
   const auto objects = read_at<const u8* const*>(list);
-  const u32 count = read_at<u32>(static_cast<const u8*>(list) + 8);
+  const u32 count = read_at<u32>(static_cast<const u8*>(list) + offsetof(EffectList, count));
   if (objects == nullptr || count == 0 || count > kEffectCount) return;
   if (!readable(objects, static_cast<usize>(count) * sizeof(uptr))) return;
   const IMAGE_NT_HEADERS64* nt = nt_headers(base);
@@ -1326,50 +1253,64 @@ std::string hex_of(const std::array<u8, 32>& digest) {
   return out;
 }
 
+}  // namespace
+
 void install_adaptive_triggers() {
-  static std::atomic<bool> installed{false};
+  static std::mutex install_mutex;
+  static bool installed = false;
+  static bool hash_checked = false;
+  static bool hashed = false;
+  std::lock_guard lock(install_mutex);
+  if (installed || (hash_checked && !hashed)) return;
   const std::optional<uptr> base = runtime::main_image();
-  if (!base || installed.load(std::memory_order_acquire)) return;
-  const std::optional<Path> path = runtime::image_path(*base);
-  if (!path) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: not installed, the title image has no file");
+  if (!base) {
+    LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: not installed, the title image is not known");
     return;
   }
-  const std::optional<std::array<u8, 32>> digest = file_blake3(*path);
-  if (!digest) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: not installed, the title file is not read",
-             log_arg("path", path_text(*path)));
-    return;
-  }
-  const std::string hash = hex_of(*digest);
-  if (hash != kTitleBlake3) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: not installed, the title file is not the known build",
-             log_arg("path", path_text(*path)), log_arg("blake3", hash));
-    return;
+  if (!hash_checked) {
+    hash_checked = true;
+    const std::optional<Path> path = runtime::image_path(*base);
+    if (!path) {
+      LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: not installed, the title image has no file");
+      return;
+    }
+    const std::optional<std::array<u8, 32>> digest = file_blake3(*path);
+    if (!digest) {
+      LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: not installed, the title file is not read",
+                    log_arg("path", path_text(*path)));
+      return;
+    }
+    const std::string hash = hex_of(*digest);
+    if (hash != kTitleBlake3) {
+      LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: not installed, the title file is not the known build",
+                    log_arg("path", path_text(*path)), log_arg("blake3", hash));
+      return;
+    }
+    hashed = true;
   }
   if (!image_executable(*base, kApplyRva, kApplySignature.size())) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: the pad apply target is outside the title code");
+    LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: the pad apply target is outside the title code");
     return;
   }
   const auto* target = reinterpret_cast<const u8*>(*base + kApplyRva);
   if (!readable(target, kApplySignature.size()) ||
       std::memcmp(target, kApplySignature.data(), kApplySignature.size()) != 0) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: the pad apply target is not the expected one");
+    LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: the pad apply target is not the expected one");
     return;
   }
   if (kApplySlotRva % sizeof(uptr) != 0 || !image_data(*base, kApplySlotRva, sizeof(uptr))) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: the pad apply slot is outside the title data");
+    LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: the pad apply slot is outside the title data");
     return;
   }
   auto* slot = reinterpret_cast<uptr*>(*base + kApplySlotRva);
   const uptr original = *base + kApplyRva;
   if (!readable(slot, sizeof(uptr)) || *static_cast<volatile uptr*>(slot) != original) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: the pad apply slot does not match the title image");
+    LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: the pad apply slot does not match the title image");
     return;
   }
   DWORD old = 0;
   if (VirtualProtect(slot, sizeof(uptr), PAGE_READWRITE, &old) == 0) {
-    LARP_LOG(Warn, "gameinput", "adaptive triggers: could not make the pad apply slot writable");
+    LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: could not make the pad apply slot writable");
     return;
   }
   g_apply_original.store(original, std::memory_order_release);
@@ -1380,19 +1321,17 @@ void install_adaptive_triggers() {
     *static_cast<volatile uptr*>(slot) = original;
     DWORD back = 0;
     if (VirtualProtect(slot, sizeof(uptr), old, &back) == 0) {
-      LARP_LOG(Error, "gameinput", "adaptive triggers: rolled back, but the pad apply slot stays writable",
-               log_arg("why", restore_error));
+      LARP_LOG_ONCE(Error, "gameinput", "adaptive triggers: rolled back, but the pad apply slot stays writable",
+                    log_arg("why", restore_error));
     } else {
-      LARP_LOG(Warn, "gameinput", "adaptive triggers: not installed, the pad apply slot was rolled back",
-               log_arg("why", restore_error));
+      LARP_LOG_ONCE(Warn, "gameinput", "adaptive triggers: not installed, the pad apply slot was rolled back",
+                    log_arg("why", restore_error));
     }
     return;
   }
-  installed.store(true, std::memory_order_release);
+  installed = true;
   LARP_LOG(Info, "gameinput", "adaptive triggers: forwarding the title's DualSense effects");
 }
-
-}  // namespace
 
 TriggerEffects adaptive_triggers() noexcept {
   std::lock_guard lock(g_effects_mutex);
@@ -1407,7 +1346,6 @@ void set_adaptive_triggers(const TriggerEffects& effects) noexcept {
 Hresult GameInputCreate(const Object** out) {
   LARP_LOG(Debug, "gameinput", "GameInputCreate: called");
   if (out == nullptr) return xasync::kInvalidArg;
-  install_adaptive_triggers();
   on_window_input(&mnk::window_message);
   *out = &the_hub()->object;
   return xgameruntime::kOk;
